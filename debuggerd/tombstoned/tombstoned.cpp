@@ -14,15 +14,18 @@
  * limitations under the License.
  */
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 #include <array>
 #include <deque>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -61,6 +64,36 @@ enum CrashStatus {
 
 struct CrashArtifact {
   unique_fd fd;
+
+  // Name of the file inside dir_fd that holds the dump when the kernel has no
+  // O_TMPFILE; empty for an anonymous O_TMPFILE inode. A named file that never
+  // reaches its tombstone path is unlinked with the artifact.
+  std::string temp_name;
+  int dir_fd = -1;
+
+  CrashArtifact() = default;
+  CrashArtifact(CrashArtifact&& other) noexcept
+      : fd(std::move(other.fd)), temp_name(std::move(other.temp_name)), dir_fd(other.dir_fd) {
+    other.temp_name.clear();
+  }
+  CrashArtifact& operator=(CrashArtifact&& other) noexcept {
+    if (this != &other) {
+      discard();
+      fd = std::move(other.fd);
+      temp_name = std::move(other.temp_name);
+      other.temp_name.clear();
+      dir_fd = other.dir_fd;
+    }
+    return *this;
+  }
+  ~CrashArtifact() { discard(); }
+
+  void discard() {
+    if (!temp_name.empty()) {
+      unlinkat(dir_fd, temp_name.c_str(), 0);
+      temp_name.clear();
+    }
+  }
 
   static CrashArtifact devnull() {
     CrashArtifact result;
@@ -114,6 +147,7 @@ class CrashQueue {
     // same filename could be handed out to multiple processes.
     CHECK(max_artifacts_ > max_concurrent_dumps_);
 
+    remove_stale_temporaries();
     find_oldest_artifact();
   }
 
@@ -141,11 +175,24 @@ class CrashQueue {
     return &queue;
   }
 
-  CrashArtifact create_temporary_file() const {
+  CrashArtifact create_temporary_file() {
     CrashArtifact result;
 
     std::optional<std::string> path;
     result.fd.reset(openat(dir_fd_, ".", O_WRONLY | O_APPEND | O_TMPFILE | O_CLOEXEC, 0660));
+    if (result.fd == -1 && (errno == EISDIR || errno == EOPNOTSUPP)) {
+      // A kernel before 3.11 ignores __O_TMPFILE and opens the directory
+      // itself, which a write open refuses with EISDIR; a filesystem without
+      // tmpfile support returns EOPNOTSUPP. Both get a named file that
+      // renameat later moves onto the tombstone path.
+      std::string name = StringPrintf("%s%d_%u", kTemporaryPrefix, getpid(), temp_serial_++);
+      result.fd.reset(openat(dir_fd_, name.c_str(),
+                             O_WRONLY | O_APPEND | O_CREAT | O_EXCL | O_CLOEXEC, 0660));
+      if (result.fd != -1) {
+        result.temp_name = std::move(name);
+        result.dir_fd = dir_fd_;
+      }
+    }
     if (result.fd == -1) {
       PLOG(FATAL) << "failed to create temporary tombstone in " << dir_path_;
     }
@@ -228,6 +275,24 @@ class CrashQueue {
   void on_crash_completed() { --num_concurrent_dumps_; }
 
  private:
+  static constexpr const char* kTemporaryPrefix = ".temporary_";
+
+  // Named temporaries outlive a tombstoned that dies mid-dump.
+  void remove_stale_temporaries() {
+    std::unique_ptr<DIR, decltype(&closedir)> dir(opendir(dir_path_.c_str()), closedir);
+    if (!dir) {
+      PLOG(ERROR) << "failed to open " << dir_path_ << " to remove stale temporaries";
+      return;
+    }
+    const size_t prefix_len = strlen(kTemporaryPrefix);
+    while (dirent* entry = readdir(dir.get())) {
+      if (strncmp(entry->d_name, kTemporaryPrefix, prefix_len) == 0 &&
+          unlinkat(dir_fd_, entry->d_name, 0) != 0) {
+        PLOG(ERROR) << "failed to remove stale temporary " << entry->d_name;
+      }
+    }
+  }
+
   void find_oldest_artifact() {
     size_t oldest_tombstone = 0;
     time_t oldest_time = std::numeric_limits<time_t>::max();
@@ -265,6 +330,7 @@ class CrashQueue {
 
   const size_t max_concurrent_dumps_;
   size_t num_concurrent_dumps_;
+  unsigned temp_serial_ = 0;
 
   bool supports_proto_;
   bool world_readable_;
@@ -408,7 +474,19 @@ static void crash_request_cb(evutil_socket_t sockfd, short ev, void* arg) {
   }
 }
 
-static bool rename_tombstone_fd(borrowed_fd fd, borrowed_fd dirfd, const std::string& path) {
+static bool rename_tombstone_fd(CrashArtifact& artifact, borrowed_fd dirfd,
+                                const std::string& path) {
+  if (!artifact.temp_name.empty()) {
+    // renameat replaces an older tombstone at path in one step.
+    if (renameat(dirfd.get(), artifact.temp_name.c_str(), dirfd.get(), path.c_str()) != 0) {
+      PLOG(ERROR) << "failed to rename tombstone to " << path;
+      return false;
+    }
+    artifact.temp_name.clear();
+    return true;
+  }
+  borrowed_fd fd = artifact.fd;
+
   // Always try to unlink the tombstone file.
   // linkat doesn't let us replace a file, so we need to unlink before linking
   // our results onto disk, and if we fail for some reason, we should delete
@@ -460,11 +538,11 @@ static void crash_completed(borrowed_fd sockfd, std::unique_ptr<Crash> crash) {
     if (!paths.proto) {
       LOG(ERROR) << "missing path for proto tombstone";
     } else {
-      rename_tombstone_fd(crash->output.proto->fd, queue->dir_fd(), *paths.proto);
+      rename_tombstone_fd(*crash->output.proto, queue->dir_fd(), *paths.proto);
     }
   }
 
-  if (rename_tombstone_fd(crash->output.text.fd, queue->dir_fd(), paths.text)) {
+  if (rename_tombstone_fd(crash->output.text, queue->dir_fd(), paths.text)) {
     if (crash->crash_type == kDebuggerdJavaBacktrace) {
       LOG(ERROR) << "Traces for pid " << crash->crash_pid << " written to: " << paths.text;
     } else {
