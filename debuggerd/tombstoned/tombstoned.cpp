@@ -65,9 +65,11 @@ enum CrashStatus {
 struct CrashArtifact {
   unique_fd fd;
 
-  // Name of the file inside dir_fd that holds the dump when the kernel has no
-  // O_TMPFILE; empty for an anonymous O_TMPFILE inode. A named file that never
-  // reaches its tombstone path is unlinked with the artifact.
+  // Name of the file inside dir_fd that holds the dump when O_TMPFILE is
+  // unavailable (a kernel without it, measured EISDIR on kernel 3.4, or a
+  // filesystem that returns EOPNOTSUPP); empty for an anonymous O_TMPFILE
+  // inode. A named file that never reaches its tombstone or ANR trace path is
+  // unlinked with the artifact.
   std::string temp_name;
   int dir_fd = -1;
 
@@ -90,7 +92,9 @@ struct CrashArtifact {
 
   void discard() {
     if (!temp_name.empty()) {
-      unlinkat(dir_fd, temp_name.c_str(), 0);
+      if (unlinkat(dir_fd, temp_name.c_str(), 0) != 0) {
+        PLOG(WARNING) << "failed to unlink temporary " << temp_name;
+      }
       temp_name.clear();
     }
   }
@@ -181,16 +185,22 @@ class CrashQueue {
     std::optional<std::string> path;
     result.fd.reset(openat(dir_fd_, ".", O_WRONLY | O_APPEND | O_TMPFILE | O_CLOEXEC, 0660));
     if (result.fd == -1 && (errno == EISDIR || errno == EOPNOTSUPP)) {
-      // A kernel before 3.11 ignores __O_TMPFILE and opens the directory
-      // itself, which a write open refuses with EISDIR; a filesystem without
-      // tmpfile support returns EOPNOTSUPP. Both get a named file that
-      // renameat later moves onto the tombstone path.
-      std::string name = StringPrintf("%s%d_%u", kTemporaryPrefix, getpid(), temp_serial_++);
-      result.fd.reset(openat(dir_fd_, name.c_str(),
-                             O_WRONLY | O_APPEND | O_CREAT | O_EXCL | O_CLOEXEC, 0660));
-      if (result.fd != -1) {
-        result.temp_name = std::move(name);
-        result.dir_fd = dir_fd_;
+      // A kernel without O_TMPFILE drops __O_TMPFILE and sees a write open of
+      // the directory ".", which fails with EISDIR (measured on kernel 3.4);
+      // a filesystem without tmpfile support returns EOPNOTSUPP (documented in
+      // open(2)). Both get a named file that renameat later moves onto the
+      // tombstone or ANR trace path. A name left by an earlier process with
+      // the same pid fails O_EXCL with EEXIST, so the next serial is tried.
+      for (int attempt = 0; attempt < kMaxTemporaryAttempts; ++attempt) {
+        std::string name = StringPrintf("%s%d_%u", kTemporaryPrefix, getpid(), temp_serial_++);
+        result.fd.reset(openat(dir_fd_, name.c_str(),
+                               O_WRONLY | O_APPEND | O_CREAT | O_EXCL | O_CLOEXEC, 0660));
+        if (result.fd != -1) {
+          result.temp_name = std::move(name);
+          result.dir_fd = dir_fd_;
+          break;
+        }
+        if (errno != EEXIST) break;
       }
     }
     if (result.fd == -1) {
@@ -276,18 +286,54 @@ class CrashQueue {
 
  private:
   static constexpr const char* kTemporaryPrefix = ".temporary_";
+  static constexpr int kMaxTemporaryAttempts = 64;
 
-  // Named temporaries outlive a tombstoned that dies mid-dump.
+  // Matches the names create_temporary_file generates:
+  // ".temporary_<pid>_<serial>", both fields decimal digits.
+  static bool is_temporary_name(const char* name) {
+    const size_t prefix_len = strlen(kTemporaryPrefix);
+    if (strncmp(name, kTemporaryPrefix, prefix_len) != 0) return false;
+    const char* p = name + prefix_len;
+    for (int field = 0; field < 2; ++field) {
+      const char* start = p;
+      while (*p >= '0' && *p <= '9') ++p;
+      if (p == start) return false;
+      if (field == 0) {
+        if (*p != '_') return false;
+        ++p;
+      }
+    }
+    return *p == '\0';
+  }
+
+  // Named temporaries outlive a tombstoned that dies mid-dump. The scan opens
+  // dir_fd_ itself so that the names read and the names unlinked come from
+  // the same directory.
   void remove_stale_temporaries() {
-    std::unique_ptr<DIR, decltype(&closedir)> dir(opendir(dir_path_.c_str()), closedir);
-    if (!dir) {
+    unique_fd scan_fd(openat(dir_fd_, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (scan_fd == -1) {
       PLOG(ERROR) << "failed to open " << dir_path_ << " to remove stale temporaries";
       return;
     }
-    const size_t prefix_len = strlen(kTemporaryPrefix);
-    while (dirent* entry = readdir(dir.get())) {
-      if (strncmp(entry->d_name, kTemporaryPrefix, prefix_len) == 0 &&
-          unlinkat(dir_fd_, entry->d_name, 0) != 0) {
+    // fdopendir takes ownership of the descriptor (fdsan checks that it is
+    // unowned), so the unique_fd gives it up first.
+    const int raw_fd = scan_fd.release();
+    std::unique_ptr<DIR, decltype(&closedir)> dir(fdopendir(raw_fd), closedir);
+    if (!dir) {
+      PLOG(ERROR) << "failed to read " << dir_path_ << " to remove stale temporaries";
+      close(raw_fd);
+      return;
+    }
+    while (true) {
+      errno = 0;
+      dirent* entry = readdir(dir.get());
+      if (entry == nullptr) {
+        if (errno != 0) {
+          PLOG(ERROR) << "failed to list " << dir_path_ << " for stale temporaries";
+        }
+        break;
+      }
+      if (is_temporary_name(entry->d_name) && unlinkat(dir_fd_, entry->d_name, 0) != 0) {
         PLOG(ERROR) << "failed to remove stale temporary " << entry->d_name;
       }
     }
@@ -477,8 +523,9 @@ static void crash_request_cb(evutil_socket_t sockfd, short ev, void* arg) {
 static bool rename_tombstone_fd(CrashArtifact& artifact, borrowed_fd dirfd,
                                 const std::string& path) {
   if (!artifact.temp_name.empty()) {
-    // renameat replaces an older tombstone at path in one step.
-    if (renameat(dirfd.get(), artifact.temp_name.c_str(), dirfd.get(), path.c_str()) != 0) {
+    // renameat replaces an older tombstone or ANR trace at path in one step.
+    // The source name lives in the directory that created the file.
+    if (renameat(artifact.dir_fd, artifact.temp_name.c_str(), dirfd.get(), path.c_str()) != 0) {
       PLOG(ERROR) << "failed to rename tombstone to " << path;
       return false;
     }
@@ -505,6 +552,12 @@ static bool rename_tombstone_fd(CrashArtifact& artifact, borrowed_fd dirfd,
     return false;
   }
   return true;
+}
+
+static void unlink_tombstone(borrowed_fd dirfd, const std::string& path) {
+  if (unlinkat(dirfd.get(), path.c_str(), 0) != 0 && errno != ENOENT) {
+    PLOG(ERROR) << "failed to unlink tombstone at " << path;
+  }
 }
 
 static void crash_completed(borrowed_fd sockfd, std::unique_ptr<Crash> crash) {
@@ -534,15 +587,31 @@ static void crash_completed(borrowed_fd sockfd, std::unique_ptr<Crash> crash) {
 
   CrashArtifactPaths paths = queue->get_next_artifact_paths();
 
-  if (crash->output.proto && crash->output.proto->fd != -1) {
+  // The proto and text files describe one crash. A commit that lands only one
+  // of them leaves the other final name holding an earlier crash, so a partial
+  // commit removes both final names.
+  const bool has_proto = crash->output.proto && crash->output.proto->fd != -1;
+  bool proto_committed = false;
+  if (has_proto) {
     if (!paths.proto) {
       LOG(ERROR) << "missing path for proto tombstone";
     } else {
-      rename_tombstone_fd(*crash->output.proto, queue->dir_fd(), *paths.proto);
+      proto_committed = rename_tombstone_fd(*crash->output.proto, queue->dir_fd(), *paths.proto);
     }
   }
 
-  if (rename_tombstone_fd(crash->output.text, queue->dir_fd(), paths.text)) {
+  const bool text_committed = rename_tombstone_fd(crash->output.text, queue->dir_fd(), paths.text);
+
+  if (has_proto && paths.proto && proto_committed != text_committed) {
+    LOG(ERROR) << "partial commit of " << paths.text << " (text "
+               << (text_committed ? "committed" : "failed") << ", proto "
+               << (proto_committed ? "committed" : "failed") << "); removing both";
+    unlink_tombstone(queue->dir_fd(), paths.text);
+    unlink_tombstone(queue->dir_fd(), *paths.proto);
+    return;
+  }
+
+  if (text_committed) {
     if (crash->crash_type == kDebuggerdJavaBacktrace) {
       LOG(ERROR) << "Traces for pid " << crash->crash_pid << " written to: " << paths.text;
     } else {
