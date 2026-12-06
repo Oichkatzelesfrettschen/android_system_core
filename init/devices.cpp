@@ -16,8 +16,10 @@
 
 #include "devices.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fnmatch.h>
+#include <stdint.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
 
@@ -366,8 +368,8 @@ void DeviceHandler::TrackDeviceUevent(const Uevent& uevent) {
     tracked_uevents_.emplace_back(uevent, device);
 }
 
-void DeviceHandler::FixupSysPermissions(const std::string& upath,
-                                        const std::string& subsystem) const {
+bool DeviceHandler::FixupSysPermissions(const std::string& upath, const std::string& subsystem,
+                                        bool relabel) const {
     // upaths omit the "/sys" that paths in this list
     // contain, so we prepend it...
     std::string path = "/sys" + upath;
@@ -376,12 +378,24 @@ void DeviceHandler::FixupSysPermissions(const std::string& upath,
         if (s.MatchWithSubsystem(path, subsystem)) s.SetPermissions(path);
     }
 
-    if (!skip_restorecon_ && access(path.c_str(), F_OK) == 0) {
-        LOG(VERBOSE) << "restorecon_recursive: " << path;
-        if (selinux_android_restorecon(path.c_str(), SELINUX_ANDROID_RESTORECON_RECURSE) != 0) {
-            PLOG(ERROR) << "selinux_android_restorecon(" << path << ") failed";
-        }
+    if (!relabel || skip_restorecon_ || access(path.c_str(), F_OK) != 0) {
+        return false;
     }
+    LOG(VERBOSE) << "restorecon_recursive: " << path;
+    if (selinux_android_restorecon(path.c_str(), SELINUX_ANDROID_RESTORECON_RECURSE) != 0) {
+        PLOG(ERROR) << "selinux_android_restorecon(" << path << ") failed";
+        return false;
+    }
+    return true;
+}
+
+// Entries directly under the device's sysfs directory, or SIZE_MAX when it cannot be read.
+static size_t CountSysfsEntries(const std::string& path) {
+    std::unique_ptr<DIR, decltype(&closedir)> dir(opendir(path.c_str()), closedir);
+    if (!dir) return SIZE_MAX;
+    size_t count = 0;
+    while (readdir(dir.get()) != nullptr) count++;
+    return count;
 }
 
 std::tuple<mode_t, uid_t, gid_t> DeviceHandler::GetDevicePermissions(
@@ -712,9 +726,27 @@ void DeviceHandler::HandleBindInternal(std::string driver_name, std::string acti
 }
 
 void DeviceHandler::HandleUevent(const Uevent& uevent) {
+    if (uevent.action == "remove") {
+        relabeled_paths_.erase(uevent.path);
+    }
     if (uevent.action == "add" || uevent.action == "change" || uevent.action == "bind" ||
         uevent.action == "online") {
-        FixupSysPermissions(uevent.path, uevent.subsystem);
+        // A driver can send a change uevent for every state update (a framebuffer that
+        // reports each vsync this way sends ~60 per second), and each recursive restorecon
+        // walks the device's whole sysfs subtree. A change relabels only when the path has
+        // no successful relabel on record or its directory gained or lost entries since
+        // then; add, bind and online always relabel. Permissions apply on every event.
+        const size_t entries = CountSysfsEntries("/sys" + uevent.path);
+        bool relabel = true;
+        if (uevent.action == "change") {
+            auto it = relabeled_paths_.find(uevent.path);
+            relabel = it == relabeled_paths_.end() || it->second != entries;
+        }
+        if (FixupSysPermissions(uevent.path, uevent.subsystem, relabel) && entries != SIZE_MAX) {
+            relabeled_paths_[uevent.path] = entries;
+        } else if (relabel) {
+            relabeled_paths_.erase(uevent.path);
+        }
     }
 
     if (uevent.action == "bind") {
