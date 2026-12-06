@@ -366,8 +366,8 @@ void DeviceHandler::TrackDeviceUevent(const Uevent& uevent) {
     tracked_uevents_.emplace_back(uevent, device);
 }
 
-void DeviceHandler::FixupSysPermissions(const std::string& upath,
-                                        const std::string& subsystem) const {
+void DeviceHandler::FixupSysPermissions(const std::string& upath, const std::string& subsystem,
+                                        bool relabel) const {
     // upaths omit the "/sys" that paths in this list
     // contain, so we prepend it...
     std::string path = "/sys" + upath;
@@ -376,7 +376,7 @@ void DeviceHandler::FixupSysPermissions(const std::string& upath,
         if (s.MatchWithSubsystem(path, subsystem)) s.SetPermissions(path);
     }
 
-    if (!skip_restorecon_ && access(path.c_str(), F_OK) == 0) {
+    if (relabel && !skip_restorecon_ && access(path.c_str(), F_OK) == 0) {
         LOG(VERBOSE) << "restorecon_recursive: " << path;
         if (selinux_android_restorecon(path.c_str(), SELINUX_ANDROID_RESTORECON_RECURSE) != 0) {
             PLOG(ERROR) << "selinux_android_restorecon(" << path << ") failed";
@@ -712,9 +712,18 @@ void DeviceHandler::HandleBindInternal(std::string driver_name, std::string acti
 }
 
 void DeviceHandler::HandleUevent(const Uevent& uevent) {
+    if (uevent.action == "remove") {
+        relabeled_paths_.erase(uevent.path);
+    }
     if (uevent.action == "add" || uevent.action == "change" || uevent.action == "bind" ||
         uevent.action == "online") {
-        FixupSysPermissions(uevent.path, uevent.subsystem);
+        // A driver can send a change uevent for every state update (a framebuffer that
+        // reports each vsync this way sends ~60 per second). The recursive restorecon
+        // relabels the device's whole sysfs subtree, so a path is relabeled when it arrives
+        // (add, bind, online, or a change for a path not yet seen); later change events
+        // update permissions only.
+        bool relabel = relabeled_paths_.insert(uevent.path).second || uevent.action != "change";
+        FixupSysPermissions(uevent.path, uevent.subsystem, relabel);
     }
 
     if (uevent.action == "bind") {

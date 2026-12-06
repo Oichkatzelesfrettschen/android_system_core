@@ -166,7 +166,8 @@ class DeviceHandler : public UeventHandler {
     std::vector<std::string> GetBlockDeviceSymlinks(const Uevent& uevent) const;
     void HandleDevice(const std::string& action, const std::string& devpath, bool block, int major,
                       int minor, const std::vector<std::string>& links) const;
-    void FixupSysPermissions(const std::string& upath, const std::string& subsystem) const;
+    void FixupSysPermissions(const std::string& upath, const std::string& subsystem,
+                             bool relabel) const;
     void HandleAshmemUevent(const Uevent& uevent);
 
     void TrackDeviceUevent(const Uevent& uevent);
@@ -183,6 +184,7 @@ class DeviceHandler : public UeventHandler {
     std::string sysfs_mount_point_;
 
     std::vector<TrackedUevent> tracked_uevents_;
+    std::set<std::string> relabeled_paths_;
     std::map<std::string, std::string> bound_drivers_;
 };
 
